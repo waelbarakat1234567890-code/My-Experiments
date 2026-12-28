@@ -226,7 +226,23 @@ async function handleWorkspacePatch(request, env) {
     parents: [baseSha],
   });
   const branchName = "ai-room/" + requestId.slice(0, 32);
-  await githubApi(env, "/repos/" + repo + "/git/refs", "POST", { ref: "refs/heads/" + branchName, sha: commit.sha });
+  const branchRefPath = "/repos/" + repo + "/git/ref/heads/" + encodeURIComponent(branchName);
+  let branchExists = false;
+  try {
+    await githubApi(env, branchRefPath);
+    branchExists = true;
+  } catch (error) {
+    if (!String(error?.message || error).includes("GitHub API 404")) throw error;
+  }
+  const owner = repo.split("/")[0];
+  const existingPulls = await githubApi(
+    env,
+    "/repos/" + repo + "/pulls?state=all&head=" + encodeURIComponent(owner + ":" + branchName) + "&base=" + baseBranch + "&per_page=20"
+  );
+  const existingPull = Array.isArray(existingPulls) ? existingPulls[0] : null;
+  if (existingPull && (existingPull.merged || existingPull.state === "closed")) {
+    return json({ error: { message: "The review request for this task was already closed or merged; create a new owner-approved task for further changes." } }, 409);
+  }
   const changedPaths = Array.from(seenPaths);
   const pullBody = [
     "## AI ROOM change",
@@ -241,13 +257,15 @@ async function handleWorkspacePatch(request, env) {
     "",
     "This change is submitted as a reviewable pull request. It is not merged automatically.",
   ].join("\n");
-  const pull = await githubApi(env, "/repos/" + repo + "/pulls", "POST", {
-    title,
-    head: branchName,
-    base: baseBranch,
-    body: pullBody,
-  });
-  return json({ success: true, repo, branch: branchName, commit_sha: commit.sha, pull_request: { number: pull.number, url: pull.html_url, state: pull.state }, changed_files: changedPaths, execution_state: "proposed_for_review" }, 201);
+  if (branchExists) {
+    await githubApi(env, "/repos/" + repo + "/git/refs/heads/" + encodeURIComponent(branchName), "PATCH", { sha: commit.sha, force: true });
+  } else {
+    await githubApi(env, "/repos/" + repo + "/git/refs", "POST", { ref: "refs/heads/" + branchName, sha: commit.sha });
+  }
+  const pull = existingPull
+    ? await githubApi(env, "/repos/" + repo + "/pulls/" + existingPull.number, "PATCH", { title, body: pullBody })
+    : await githubApi(env, "/repos/" + repo + "/pulls", "POST", { title, head: branchName, base: baseBranch, body: pullBody });
+  return json({ success: true, repo, branch: branchName, commit_sha: commit.sha, pull_request: { number: pull.number, url: pull.html_url, state: pull.state }, changed_files: changedPaths, execution_state: "proposed_for_review" }, existingPull ? 200 : 201);
 }
 
 async function handleWorkspacePullRequestStatus(request, env) {
