@@ -59,13 +59,13 @@ function providerStatuses(env) {
   const groq = freeProviderStatus("groq", env.GROQ_MODEL, env.GROQ_API_KEY, env.GROQ_FREE_MODEL_ALLOWLIST, env.GROQ_FREE_TIER_ONLY);
   const model = env.OPENROUTER_MODEL || "";
   const keyConfigured = Boolean(env.OPENROUTER_API_KEY);
-  const freeOnly = String(env.OPENROUTER_FREE_TIER_ONLY || "").trim().toLowerCase() === "true";
-  const modelAllowed = model.endsWith(":free");
-  const eligible = keyConfigured && Boolean(model) && freeOnly && modelAllowed;
+  const freeOnly = model.endsWith(":free");
+  const modelAllowed = freeOnly;
+  const eligible = keyConfigured && Boolean(model) && modelAllowed;
   const openrouter = {
     provider: "openrouter", model: model || null, configured: keyConfigured && Boolean(model),
     freeOnly, modelAllowed, eligible,
-    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !freeOnly ? "free-tier-only confirmation is not enabled" : !modelAllowed ? "model must end with :free" : null,
+    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !modelAllowed ? "model must end with :free" : null,
   };
   return [gemini, groq, openrouter];
 }
