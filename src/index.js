@@ -339,6 +339,10 @@ async function handleWorkspaceWorkflowRun(request, env) {
     githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/jobs?per_page=50"),
     githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/artifacts?per_page=100"),
   ]);
+  const commitStatus = run.head_sha
+    ? await githubApi(env, "/repos/" + repo + "/commits/" + run.head_sha + "/status")
+    : { statuses: [] };
+  const verification = (commitStatus.statuses || []).find(item => item.context === "abk/release-verification") || null;
   const buildJob = (jobs.jobs || []).find(item => item.name === "build") || (jobs.jobs || [])[0] || null;
   return json({
     id: run.id,
@@ -348,6 +352,7 @@ async function handleWorkspaceWorkflowRun(request, env) {
     url: run.html_url,
     created_at: run.created_at,
     head_sha: run.head_sha,
+    verification: verification ? { state: verification.state, description: verification.description, target_url: verification.target_url } : null,
     job: buildJob ? {
       name: buildJob.name,
       status: buildJob.status,
