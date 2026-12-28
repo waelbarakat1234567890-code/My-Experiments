@@ -39,6 +39,40 @@ function isAuthorized(request, env) {
   return Boolean(expected && supplied && supplied === expected);
 }
 
+function freeProviderStatus(provider, model, apiKey, allowlistRaw, freeOnlyFlag) {
+  const allowlist = String(allowlistRaw || "").split(",").map(value => value.trim()).filter(Boolean);
+  const keyConfigured = Boolean(apiKey);
+  const modelConfigured = Boolean(model);
+  const freeOnly = String(freeOnlyFlag || "").trim().toLowerCase() === "true";
+  const modelAllowed = modelConfigured && allowlist.includes(model);
+  const eligible = keyConfigured && modelConfigured && freeOnly && modelAllowed;
+  let reason = null;
+  if (!keyConfigured) reason = "provider API key is not configured";
+  else if (!modelConfigured) reason = "provider model is not configured";
+  else if (!freeOnly) reason = "free-tier-only confirmation is not enabled";
+  else if (!modelAllowed) reason = "model is not present in the explicit free-model allowlist";
+  return { provider, model: model || null, configured: keyConfigured && modelConfigured, freeOnly, modelAllowed, eligible, reason };
+}
+
+function providerStatuses(env) {
+  const gemini = freeProviderStatus("gemini", env.GEMINI_MODEL, env.GEMINI_API_KEY, env.GEMINI_FREE_MODEL_ALLOWLIST, env.GEMINI_FREE_TIER_ONLY);
+  const groq = freeProviderStatus("groq", env.GROQ_MODEL, env.GROQ_API_KEY, env.GROQ_FREE_MODEL_ALLOWLIST, env.GROQ_FREE_TIER_ONLY);
+  const model = env.OPENROUTER_MODEL || "";
+  const keyConfigured = Boolean(env.OPENROUTER_API_KEY);
+  const freeOnly = String(env.OPENROUTER_FREE_TIER_ONLY || "").trim().toLowerCase() === "true";
+  const modelAllowed = model.endsWith(":free");
+  const eligible = keyConfigured && Boolean(model) && freeOnly && modelAllowed;
+  const openrouter = {
+    provider: "openrouter", model: model || null, configured: keyConfigured && Boolean(model),
+    freeOnly, modelAllowed, eligible,
+    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !freeOnly ? "free-tier-only confirmation is not enabled" : !modelAllowed ? "model must end with :free" : null,
+  };
+  return [gemini, groq, openrouter];
+}
+
+function assertFreeProvider(status) {
+  if (!status.eligible) throw new Error(`${status.provider} blocked by free-only policy: ${status.reason}`);
+}
 function errorMessage(data, fallback) {
   return data?.error?.message || data?.message || fallback;
 }
@@ -181,28 +215,21 @@ async function handleChat(request, env) {
     return json({ error: { message: "Tool calling is not enabled in this gateway version" } }, 400);
   }
 
+  // Fail closed: a provider is called only when its model is explicitly allowlisted as free.
+  const statuses = providerStatuses(env);
+  const statusByName = Object.fromEntries(statuses.map(item => [item.provider, item]));
   const attempts = [
-    ["gemini", () => callGemini(body, env)],
-    ["groq", () => callOpenAiCompatible(
-      "Groq",
-      "https://api.groq.com/openai/v1/chat/completions",
-      env.GROQ_API_KEY,
-      env.GROQ_MODEL,
-      body,
-    )],
+    ["gemini", () => {
+      assertFreeProvider(statusByName.gemini);
+      return callGemini(body, env);
+    }],
+    ["groq", () => {
+      assertFreeProvider(statusByName.groq);
+      return callOpenAiCompatible("Groq", "https://api.groq.com/openai/v1/chat/completions", env.GROQ_API_KEY, env.GROQ_MODEL, body);
+    }],
     ["openrouter", () => {
-      const model = env.OPENROUTER_MODEL || "";
-      if (!model.endsWith(":free")) {
-        throw new Error("OpenRouter blocked: OPENROUTER_MODEL must end with :free");
-      }
-      return callOpenAiCompatible(
-        "OpenRouter",
-        "https://openrouter.ai/api/v1/chat/completions",
-        env.OPENROUTER_API_KEY,
-        model,
-        body,
-        { "http-referer": "https://airoom.app", "x-title": "AI ROOM" },
-      );
+      assertFreeProvider(statusByName.openrouter);
+      return callOpenAiCompatible("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", env.OPENROUTER_API_KEY, env.OPENROUTER_MODEL, body, { "http-referer": "https://airoom.app", "x-title": "AI ROOM" });
     }],
   ];
 
@@ -217,6 +244,8 @@ async function handleChat(request, env) {
           fallback_used: failures.length > 0,
           failed_providers: failures,
           billing_policy: "free-only",
+          free_policy_enforced: true,
+          policy_version: 2,
         },
       });
     } catch (error) {
@@ -229,7 +258,7 @@ async function handleChat(request, env) {
       message: "All configured free providers failed",
       providers: failures,
     },
-    ai_room: { billing_policy: "free-only" },
+    ai_room: { billing_policy: "free-only", free_policy_enforced: true, policy_version: 2 },
   }, 503);
 }
 
@@ -244,6 +273,11 @@ export default {
       return json({ status: "ok", service: "AI ROOM Cloud Gateway", billing_policy: "free-only" });
     }
 
+    if (request.method === "GET" && url.pathname === "/v1/providers/status") {
+      if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+      const providers = providerStatuses(env);
+      return json({ billing_policy: "free-only", free_policy_enforced: true, policy_version: 2, any_provider_eligible: providers.some(provider => provider.eligible), providers });
+    }
     if (request.method === "GET" && url.pathname === "/v1/models") {
       if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
       return json({
