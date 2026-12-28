@@ -39,6 +39,400 @@ function isAuthorized(request, env) {
   return Boolean(expected && supplied && supplied === expected);
 }
 
+function freeProviderStatus(provider, model, apiKey, allowlistRaw, freeOnlyFlag) {
+  const allowlist = String(allowlistRaw || "").split(",").map(value => value.trim()).filter(Boolean);
+  const keyConfigured = Boolean(apiKey);
+  const modelConfigured = Boolean(model);
+  const freeOnly = String(freeOnlyFlag || "").trim().toLowerCase() === "true";
+  const modelAllowed = modelConfigured && allowlist.includes(model);
+  const eligible = keyConfigured && modelConfigured && freeOnly && modelAllowed;
+  let reason = null;
+  if (!keyConfigured) reason = "provider API key is not configured";
+  else if (!modelConfigured) reason = "provider model is not configured";
+  else if (!freeOnly) reason = "free-tier-only confirmation is not enabled";
+  else if (!modelAllowed) reason = "model is not present in the explicit free-model allowlist";
+  return { provider, model: model || null, configured: keyConfigured && modelConfigured, freeOnly, modelAllowed, eligible, reason };
+}
+
+function providerStatuses(env) {
+  const gemini = freeProviderStatus("gemini", env.GEMINI_MODEL, env.GEMINI_API_KEY, env.GEMINI_FREE_MODEL_ALLOWLIST, env.GEMINI_FREE_TIER_ONLY);
+  const groq = freeProviderStatus("groq", env.GROQ_MODEL, env.GROQ_API_KEY, env.GROQ_FREE_MODEL_ALLOWLIST, env.GROQ_FREE_TIER_ONLY);
+  const model = env.OPENROUTER_MODEL || "";
+  const keyConfigured = Boolean(env.OPENROUTER_API_KEY);
+  const freeOnly = model.endsWith(":free");
+  const modelAllowed = freeOnly;
+  const eligible = keyConfigured && Boolean(model) && modelAllowed;
+  const openrouter = {
+    provider: "openrouter", model: model || null, configured: keyConfigured && Boolean(model),
+    freeOnly, modelAllowed, eligible,
+    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !modelAllowed ? "model must end with :free" : null,
+  };
+  return [gemini, groq, openrouter];
+}
+
+function assertFreeProvider(status) {
+  if (!status.eligible) throw new Error(`${status.provider} blocked by free-only policy: ${status.reason}`);
+}
+
+const WORKSPACE_REPOSITORIES = new Set([
+  "waelbarakat1234567890-code/ABK",
+  "waelbarakat1234567890-code/My-Experiments",
+]);
+
+function isAllowedWorkspacePath(repo, path) {
+  if (typeof path !== "string" || !path || path.startsWith("/") || path.includes("\\") || path.split("/").some(part => part === ".." || part === ".")) return false;
+  if (repo === "waelbarakat1234567890-code/ABK") {
+    return (path.startsWith("app/src/main/java/com/example/data/") && path.endsWith(".kt"))
+      || (path.startsWith("app/src/main/java/com/example/models/") && path.endsWith(".kt"))
+      || (path.startsWith("app/src/main/java/com/example/platform/") && path.endsWith(".kt"))
+      || path === "app/src/main/java/com/example/ui/AiRoomViewModel.kt"
+      || (path.startsWith("app/src/test/java/com/example/") && path.endsWith(".kt"))
+      || path === ".github/workflows/build-abk-apk.yml";
+  }
+  if (repo === "waelbarakat1234567890-code/My-Experiments") {
+    return ["src/index.js", "README.md", "wrangler.toml"].includes(path);
+  }
+  return false;
+}
+
+function encodeRepoPath(path) {
+  return path.split("/").map(segment => encodeURIComponent(segment)).join("/");
+}
+
+async function githubApi(env, path, method = "GET", body = undefined) {
+  if (!env.GITHUB_TOKEN) throw new Error("GitHub workspace integration is not configured");
+  const response = await fetch("https://api.github.com" + path, {
+    method,
+    headers: {
+      authorization: "Bearer " + env.GITHUB_TOKEN,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "content-type": "application/json",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = typeof data.message === "string" ? data.message.slice(0, 240) : "GitHub API request failed";
+    throw new Error("GitHub API " + response.status + ": " + message);
+  }
+  return data;
+}
+
+function decodeGitHubText(content) {
+  const binary = atob(String(content || "").replace(/\s/g, ""));
+  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function hasSecretMaterial(value) {
+  return /(gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{24,})/.test(value);
+}
+
+
+async function handleWorkspaceTree(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  if (!WORKSPACE_REPOSITORIES.has(repo) || (url.searchParams.get("ref") || "main") !== "main") {
+    return json({ error: { message: "Repository or ref is outside the workspace allowlist" } }, 403);
+  }
+  const branchRef = await githubApi(env, "/repos/" + repo + "/git/ref/heads/main");
+  const commit = await githubApi(env, "/repos/" + repo + "/git/commits/" + branchRef.object.sha);
+  const tree = await githubApi(env, "/repos/" + repo + "/git/trees/" + commit.tree.sha + "?recursive=1");
+  if (tree.truncated) return json({ error: { message: "Repository tree was truncated; use narrower directory inspection" } }, 413);
+  const files = (tree.tree || [])
+    .filter(item => item.type === "blob" && isAllowedWorkspacePath(repo, item.path))
+    .map(item => ({ path: item.path, blob_sha: item.sha, size: item.size || 0 }));
+  return json({ repo, ref: "main", base_sha: branchRef.object.sha, files });
+}
+
+async function handleWorkspaceFile(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const path = url.searchParams.get("path") || "";
+  const ref = url.searchParams.get("ref") || "main";
+  if (!WORKSPACE_REPOSITORIES.has(repo) || !isAllowedWorkspacePath(repo, path) || ref !== "main") {
+    return json({ error: { message: "Repository, path, or ref is outside the workspace allowlist" } }, 403);
+  }
+  const file = await githubApi(env, "/repos/" + repo + "/contents/" + encodeRepoPath(path) + "?ref=main");
+  if (file.type !== "file" || file.encoding !== "base64" || typeof file.content !== "string") {
+    return json({ error: { message: "Requested workspace item is not a supported text file" } }, 415);
+  }
+  const currentRef = await githubApi(env, "/repos/" + repo + "/git/ref/heads/main");
+  return json({ repo, path, ref, base_sha: currentRef.object.sha, blob_sha: file.sha, size: file.size, content: decodeGitHubText(file.content) });
+}
+
+async function handleWorkspacePatch(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: { message: "Invalid JSON body" } }, 400); }
+  const repo = String(body.repo || "");
+  const baseBranch = String(body.base_branch || "main");
+  const baseSha = String(body.base_sha || "");
+  const requestId = String(body.request_id || "").toLowerCase();
+  const taskId = String(body.task_id || "").slice(0, 80);
+  const title = String(body.title || "AI ROOM workspace change").trim().slice(0, 100);
+  const summary = String(body.summary || "").trim().slice(0, 2000);
+  const approvedPaths = Array.isArray(body.approved_paths) ? body.approved_paths : [];
+  const operations = Array.isArray(body.operations) ? body.operations : [];
+  if (!WORKSPACE_REPOSITORIES.has(repo) || baseBranch !== "main") return json({ error: { message: "Repository or base branch is not allowed" } }, 403);
+  if (!/^[0-9a-f]{40}$/i.test(baseSha) || !/^[0-9a-f-]{16,64}$/i.test(requestId) || !taskId || !title || !summary) {
+    return json({ error: { message: "Missing or invalid request metadata" } }, 400);
+  }
+  if (operations.length < 1 || operations.length > 10) return json({ error: { message: "A patch must contain between 1 and 10 file operations" } }, 400);
+  const seenPaths = new Set();
+  const currentRef = await githubApi(env, "/repos/" + repo + "/git/ref/heads/main");
+  if (currentRef.object.sha !== baseSha) return json({ error: { message: "Base branch changed; refresh files and prepare the patch again", current_base_sha: currentRef.object.sha } }, 409);
+  const baseCommit = await githubApi(env, "/repos/" + repo + "/git/commits/" + baseSha);
+  const treeEntries = [];
+  let totalBytes = 0;
+  for (const operation of operations) {
+    const path = String(operation.path || "");
+    const oldText = typeof operation.old_text === "string" ? operation.old_text : "";
+    const newText = typeof operation.new_text === "string" ? operation.new_text : "";
+    const expectedBlobSha = String(operation.expected_blob_sha || "");
+    if (!isAllowedWorkspacePath(repo, path) || !approvedPaths.includes(path) || seenPaths.has(path)) {
+      return json({ error: { message: "Path is not approved or allowed: " + path.slice(0, 120) } }, 403);
+    }
+    if (!oldText || !/^[0-9a-f]{40}$/i.test(expectedBlobSha)) return json({ error: { message: "Invalid exact-replacement operation for " + path } }, 400);
+    if (hasSecretMaterial(oldText) || hasSecretMaterial(newText)) return json({ error: { message: "Patch rejected because it appears to contain credential material" } }, 400);
+    seenPaths.add(path);
+    const file = await githubApi(env, "/repos/" + repo + "/contents/" + encodeRepoPath(path) + "?ref=main");
+    if (file.type !== "file" || file.encoding !== "base64" || file.sha !== expectedBlobSha) {
+      return json({ error: { message: "File changed or is not a supported text file: " + path } }, 409);
+    }
+    const original = decodeGitHubText(file.content);
+    const first = original.indexOf(oldText);
+    if (first < 0 || original.indexOf(oldText, first + oldText.length) >= 0) {
+      return json({ error: { message: "Exact source snippet must occur exactly once: " + path } }, 409);
+    }
+    const updated = original.slice(0, first) + newText + original.slice(first + oldText.length);
+    totalBytes += new TextEncoder().encode(updated).length;
+    if (totalBytes > 350000) return json({ error: { message: "Patch exceeds the 350 KB total text limit" } }, 413);
+    const blob = await githubApi(env, "/repos/" + repo + "/git/blobs", "POST", { content: updated, encoding: "utf-8" });
+    treeEntries.push({ path, mode: "100644", type: "blob", sha: blob.sha });
+  }
+  const tree = await githubApi(env, "/repos/" + repo + "/git/trees", "POST", { base_tree: baseCommit.tree.sha, tree: treeEntries });
+  const planId = String(body.plan_id || "unspecified").slice(0, 80);
+  const commitMessage = ("AI ROOM: " + title + "\n\nTask: " + taskId + "\nPlan: " + planId + "\n\n" + summary).slice(0, 5000);
+  const commit = await githubApi(env, "/repos/" + repo + "/git/commits", "POST", {
+    message: commitMessage,
+    tree: tree.sha,
+    parents: [baseSha],
+  });
+  const branchName = "ai-room/" + requestId.slice(0, 32);
+  const branchRefPath = "/repos/" + repo + "/git/ref/heads/" + encodeURIComponent(branchName);
+  let branchExists = false;
+  try {
+    await githubApi(env, branchRefPath);
+    branchExists = true;
+  } catch (error) {
+    if (!String(error?.message || error).includes("GitHub API 404")) throw error;
+  }
+  const owner = repo.split("/")[0];
+  const existingPulls = await githubApi(
+    env,
+    "/repos/" + repo + "/pulls?state=all&head=" + encodeURIComponent(owner + ":" + branchName) + "&base=" + baseBranch + "&per_page=20"
+  );
+  const existingPull = Array.isArray(existingPulls) ? existingPulls[0] : null;
+  if (existingPull && (existingPull.merged || existingPull.state === "closed")) {
+    return json({ error: { message: "The review request for this task was already closed or merged; create a new owner-approved task for further changes." } }, 409);
+  }
+  const changedPaths = Array.from(seenPaths);
+  const pullBody = [
+    "## AI ROOM change",
+    "",
+    summary,
+    "",
+    "- Task: " + taskId,
+    "- Plan: " + planId,
+    "- Base: " + baseSha,
+    "- Changed files:",
+    ...changedPaths.map(path => "- " + path),
+    "",
+    "This change is submitted as a reviewable pull request. It is not merged automatically.",
+  ].join("\n");
+  if (branchExists) {
+    await githubApi(env, "/repos/" + repo + "/git/refs/heads/" + encodeURIComponent(branchName), "PATCH", { sha: commit.sha, force: true });
+  } else {
+    await githubApi(env, "/repos/" + repo + "/git/refs", "POST", { ref: "refs/heads/" + branchName, sha: commit.sha });
+  }
+  const pull = existingPull
+    ? await githubApi(env, "/repos/" + repo + "/pulls/" + existingPull.number, "PATCH", { title, body: pullBody })
+    : await githubApi(env, "/repos/" + repo + "/pulls", "POST", { title, head: branchName, base: baseBranch, body: pullBody });
+  return json({ success: true, repo, branch: branchName, commit_sha: commit.sha, pull_request: { number: pull.number, url: pull.html_url, state: pull.state }, changed_files: changedPaths, execution_state: "proposed_for_review" }, existingPull ? 200 : 201);
+}
+
+async function handleWorkspaceWorkflowDispatch(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const body = await request.json();
+  const repo = String(body.repository || "");
+  const workflow = String(body.workflow_id || "");
+  const ref = String(body.ref || "");
+  const taskId = String(body.task_id || "");
+  const planId = String(body.plan_id || "");
+  const publishRelease = body.publish_release === true;
+  if (repo !== "waelbarakat1234567890-code/ABK" || workflow !== "build-abk-apk.yml" || ref !== "main" ||
+      body.owner_approved !== true || !taskId || !planId) {
+    return json({ error: { message: "Only an owner-approved ABK build workflow on main is permitted" } }, 403);
+  }
+  const workflowPath = "/repos/" + repo + "/actions/workflows/" + workflow;
+  const before = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=1");
+  const beforeId = before.workflow_runs && before.workflow_runs[0] ? Number(before.workflow_runs[0].id) : 0;
+  const requestedAt = new Date().toISOString();
+  await githubApi(env, workflowPath + "/dispatches", "POST", {
+    ref: "main",
+    inputs: {
+      publish_release: publishRelease ? "true" : "false",
+      task_id: taskId.slice(0, 120),
+      plan_id: planId.slice(0, 120),
+    },
+  });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 1250));
+    const latest = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=10");
+    const run = (latest.workflow_runs || [])
+      .filter(item => Number(item.id) > beforeId && Date.parse(item.created_at || "") >= Date.parse(requestedAt) - 5000)
+      .sort((a, b) => Number(b.id) - Number(a.id))[0];
+    if (run) {
+      return json({
+        success: true,
+        run_id: Number(run.id),
+        run_number: run.run_number,
+        status: run.status,
+        url: run.html_url,
+        requested_at: requestedAt,
+        publish_release: publishRelease,
+        task_id: taskId,
+        plan_id: planId,
+      }, 202);
+    }
+  }
+  return json({
+    success: true,
+    run_id: null,
+    requested_at: requestedAt,
+    publish_release: publishRelease,
+    task_id: taskId,
+    plan_id: planId,
+    message: "Workflow dispatch accepted; run ID is not visible yet.",
+  }, 202);
+}
+
+async function handleWorkspaceWorkflowRun(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const runId = Number(url.searchParams.get("run_id"));
+  if (repo !== "waelbarakat1234567890-code/ABK" || !Number.isInteger(runId) || runId < 1) {
+    return json({ error: { message: "Invalid ABK workflow run reference" } }, 400);
+  }
+  const [run, jobs, artifacts] = await Promise.all([
+    githubApi(env, "/repos/" + repo + "/actions/runs/" + runId),
+    githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/jobs?per_page=50"),
+    githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/artifacts?per_page=100"),
+  ]);
+  const commitStatus = run.head_sha
+    ? await githubApi(env, "/repos/" + repo + "/commits/" + run.head_sha + "/status")
+    : { statuses: [] };
+  const verification = (commitStatus.statuses || []).find(item => item.context === "abk/release-verification") || null;
+  const buildJob = (jobs.jobs || []).find(item => item.name === "build") || (jobs.jobs || [])[0] || null;
+  return json({
+    id: run.id,
+    run_number: run.run_number,
+    status: run.status,
+    conclusion: run.conclusion,
+    url: run.html_url,
+    created_at: run.created_at,
+    head_sha: run.head_sha,
+    verification: verification ? { state: verification.state, description: verification.description, target_url: verification.target_url } : null,
+    job: buildJob ? {
+      name: buildJob.name,
+      status: buildJob.status,
+      conclusion: buildJob.conclusion,
+      outputs: buildJob.outputs || {},
+      steps: (buildJob.steps || []).map(step => ({ name: step.name, status: step.status, conclusion: step.conclusion })),
+    } : null,
+    artifacts: (artifacts.artifacts || []).map(item => ({ name: item.name, expired: item.expired, size_in_bytes: item.size_in_bytes })),
+  });
+}
+
+async function handleWorkspaceWorkflowRuns(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const since = url.searchParams.get("since") || "";
+  if (repo !== "waelbarakat1234567890-code/ABK" || !Number.isFinite(Date.parse(since))) {
+    return json({ error: { message: "Invalid workflow search reference" } }, 400);
+  }
+  const result = await githubApi(env, "/repos/" + repo + "/actions/workflows/build-abk-apk.yml/runs?branch=main&event=workflow_dispatch&per_page=20");
+  const runs = (result.workflow_runs || [])
+    .filter(item => Date.parse(item.created_at || "") >= Date.parse(since) - 5000)
+    .map(item => ({ id: item.id, run_number: item.run_number, status: item.status, conclusion: item.conclusion, url: item.html_url, created_at: item.created_at }));
+  return json({ runs });
+}
+
+async function handleWorkspacePullRequestStatus(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const number = Number(url.searchParams.get("number"));
+  if (!WORKSPACE_REPOSITORIES.has(repo) || !Number.isInteger(number) || number < 1) {
+    return json({ error: { message: "Invalid repository or pull request number" } }, 400);
+  }
+  const pull = await githubApi(env, "/repos/" + repo + "/pulls/" + number);
+  const headSha = pull.head && pull.head.sha;
+  let checks = { check_runs: [] };
+  let status = { state: "pending", statuses: [] };
+  let files = [];
+  if (headSha) {
+    const results = await Promise.all([
+      githubApi(env, "/repos/" + repo + "/commits/" + headSha + "/check-runs?per_page=100"),
+      githubApi(env, "/repos/" + repo + "/commits/" + headSha + "/status"),
+      githubApi(env, "/repos/" + repo + "/pulls/" + number + "/files?per_page=20"),
+    ]);
+    checks = results[0];
+    status = results[1];
+    files = results[2];
+  }
+  const checkRuns = checks.check_runs || [];
+  const statusContexts = status.statuses || [];
+  const checksComplete = checkRuns.length > 0 && checkRuns.every(item =>
+    item.status === "completed" && item.conclusion === "success"
+  );
+  const statusContextsPass = statusContexts.every(item => item.state === "success");
+  const allChecksPassed = checksComplete && statusContextsPass;
+  return json({
+    repo,
+    number,
+    url: pull.html_url,
+    state: pull.state,
+    merged: Boolean(pull.merged),
+    head_sha: headSha || null,
+    base_sha: pull.base && pull.base.sha || null,
+    all_checks_passed: allChecksPassed,
+    checks: checkRuns.map(item => ({ name: item.name, status: item.status, conclusion: item.conclusion, html_url: item.html_url })),
+    combined_status: status.state || "pending",
+    statuses: statusContexts.map(item => ({ context: item.context, state: item.state, description: item.description, target_url: item.target_url })),
+    changed_files: (files || []).slice(0, 20).map(item => ({
+      filename: item.filename,
+      status: item.status,
+      additions: item.additions,
+      deletions: item.deletions,
+      patch: String(item.patch || "").slice(0, 8000),
+    })),
+  });
+}
+
 function errorMessage(data, fallback) {
   return data?.error?.message || data?.message || fallback;
 }
@@ -181,28 +575,21 @@ async function handleChat(request, env) {
     return json({ error: { message: "Tool calling is not enabled in this gateway version" } }, 400);
   }
 
+  // Fail closed: a provider is called only when its model is explicitly allowlisted as free.
+  const statuses = providerStatuses(env);
+  const statusByName = Object.fromEntries(statuses.map(item => [item.provider, item]));
   const attempts = [
-    ["gemini", () => callGemini(body, env)],
-    ["groq", () => callOpenAiCompatible(
-      "Groq",
-      "https://api.groq.com/openai/v1/chat/completions",
-      env.GROQ_API_KEY,
-      env.GROQ_MODEL,
-      body,
-    )],
+    ["gemini", () => {
+      assertFreeProvider(statusByName.gemini);
+      return callGemini(body, env);
+    }],
+    ["groq", () => {
+      assertFreeProvider(statusByName.groq);
+      return callOpenAiCompatible("Groq", "https://api.groq.com/openai/v1/chat/completions", env.GROQ_API_KEY, env.GROQ_MODEL, body);
+    }],
     ["openrouter", () => {
-      const model = env.OPENROUTER_MODEL || "";
-      if (!model.endsWith(":free")) {
-        throw new Error("OpenRouter blocked: OPENROUTER_MODEL must end with :free");
-      }
-      return callOpenAiCompatible(
-        "OpenRouter",
-        "https://openrouter.ai/api/v1/chat/completions",
-        env.OPENROUTER_API_KEY,
-        model,
-        body,
-        { "http-referer": "https://airoom.app", "x-title": "AI ROOM" },
-      );
+      assertFreeProvider(statusByName.openrouter);
+      return callOpenAiCompatible("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", env.OPENROUTER_API_KEY, env.OPENROUTER_MODEL, body, { "http-referer": "https://airoom.app", "x-title": "AI ROOM" });
     }],
   ];
 
@@ -217,6 +604,8 @@ async function handleChat(request, env) {
           fallback_used: failures.length > 0,
           failed_providers: failures,
           billing_policy: "free-only",
+          free_policy_enforced: true,
+          policy_version: 2,
         },
       });
     } catch (error) {
@@ -229,7 +618,7 @@ async function handleChat(request, env) {
       message: "All configured free providers failed",
       providers: failures,
     },
-    ai_room: { billing_policy: "free-only" },
+    ai_room: { billing_policy: "free-only", free_policy_enforced: true, policy_version: 2 },
   }, 503);
 }
 
@@ -244,6 +633,41 @@ export default {
       return json({ status: "ok", service: "AI ROOM Cloud Gateway", billing_policy: "free-only" });
     }
 
+
+    if (request.method === "GET" && url.pathname === "/v1/github/tree") {
+      try { return await handleWorkspaceTree(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/file") {
+      try { return await handleWorkspaceFile(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "POST" && url.pathname === "/v1/github/patch") {
+      try { return await handleWorkspacePatch(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "POST" && url.pathname === "/v1/github/workflow/dispatch") {
+      try { return await handleWorkspaceWorkflowDispatch(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/workflow-run") {
+      try { return await handleWorkspaceWorkflowRun(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/workflow-runs") {
+      try { return await handleWorkspaceWorkflowRuns(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/pull-request") {
+      try { return await handleWorkspacePullRequestStatus(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+
+    if (request.method === "GET" && url.pathname === "/v1/providers/status") {
+      if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+      const providers = providerStatuses(env);
+      return json({ billing_policy: "free-only", free_policy_enforced: true, policy_version: 2, any_provider_eligible: providers.some(provider => provider.eligible), providers });
+    }
     if (request.method === "GET" && url.pathname === "/v1/models") {
       if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
       return json({
