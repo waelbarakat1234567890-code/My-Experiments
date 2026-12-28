@@ -283,8 +283,24 @@ async function handleWorkspaceWorkflowDispatch(request, env) {
     return json({ error: { message: "Only an owner-approved ABK build workflow on main is permitted" } }, 403);
   }
   const workflowPath = "/repos/" + repo + "/actions/workflows/" + workflow;
-  const before = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=1");
-  const beforeId = before.workflow_runs && before.workflow_runs[0] ? Number(before.workflow_runs[0].id) : 0;
+  const runTitle = "AI ROOM task " + taskId.slice(0, 120) + " | release=" + String(publishRelease);
+  const before = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=100");
+  const existingRun = (before.workflow_runs || []).find(item => item.display_title === runTitle);
+  if (existingRun) {
+    return json({
+      success: true,
+      run_id: Number(existingRun.id),
+      run_number: existingRun.run_number,
+      status: existingRun.status,
+      url: existingRun.html_url,
+      requested_at: existingRun.created_at,
+      publish_release: publishRelease,
+      task_id: taskId,
+      plan_id: planId,
+      reused: true,
+    }, 202);
+  }
+  const beforeId = Math.max(0, ...(before.workflow_runs || []).map(item => Number(item.id) || 0));
   const requestedAt = new Date().toISOString();
   await githubApi(env, workflowPath + "/dispatches", "POST", {
     ref: "main",
@@ -296,9 +312,9 @@ async function handleWorkspaceWorkflowDispatch(request, env) {
   });
   for (let attempt = 0; attempt < 8; attempt += 1) {
     await new Promise(resolve => setTimeout(resolve, 1250));
-    const latest = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=10");
+    const latest = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=100");
     const run = (latest.workflow_runs || [])
-      .filter(item => Number(item.id) > beforeId && Date.parse(item.created_at || "") >= Date.parse(requestedAt) - 5000)
+      .filter(item => Number(item.id) > beforeId && item.display_title === runTitle)
       .sort((a, b) => Number(b.id) - Number(a.id))[0];
     if (run) {
       return json({
@@ -311,6 +327,7 @@ async function handleWorkspaceWorkflowDispatch(request, env) {
         publish_release: publishRelease,
         task_id: taskId,
         plan_id: planId,
+        reused: false,
       }, 202);
     }
   }
