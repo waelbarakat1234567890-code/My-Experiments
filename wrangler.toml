@@ -12,3 +12,4 @@ compatibility_date = "2026-12-28"
 # GROQ_FREE_MODEL_ALLOWLIST = "<verified-free-model-id>"
 # GROQ_FREE_TIER_ONLY = "true"  # only after account billing is disabled/verified
 # OPENROUTER_FREE_TIER_ONLY = "true"
+# GITHUB_TOKEN is a Worker secret; never put it in vars or source.
