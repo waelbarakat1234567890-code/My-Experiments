@@ -129,6 +129,25 @@ function hasSecretMaterial(value) {
   return /(gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{24,})/.test(value);
 }
 
+
+async function handleWorkspaceTree(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  if (!WORKSPACE_REPOSITORIES.has(repo) || (url.searchParams.get("ref") || "main") !== "main") {
+    return json({ error: { message: "Repository or ref is outside the workspace allowlist" } }, 403);
+  }
+  const branchRef = await githubApi(env, "/repos/" + repo + "/git/ref/heads/main");
+  const commit = await githubApi(env, "/repos/" + repo + "/git/commits/" + branchRef.object.sha);
+  const tree = await githubApi(env, "/repos/" + repo + "/git/trees/" + commit.tree.sha + "?recursive=1");
+  if (tree.truncated) return json({ error: { message: "Repository tree was truncated; use narrower directory inspection" } }, 413);
+  const files = (tree.tree || [])
+    .filter(item => item.type === "blob" && isAllowedWorkspacePath(repo, item.path))
+    .map(item => ({ path: item.path, blob_sha: item.sha, size: item.size || 0 }));
+  return json({ repo, ref: "main", base_sha: branchRef.object.sha, files });
+}
+
 async function handleWorkspaceFile(request, env) {
   if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
   if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
@@ -467,6 +486,10 @@ export default {
     }
 
 
+    if (request.method === "GET" && url.pathname === "/v1/github/tree") {
+      try { return await handleWorkspaceTree(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
     if (request.method === "GET" && url.pathname === "/v1/github/file") {
       try { return await handleWorkspaceFile(request, env); }
       catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
