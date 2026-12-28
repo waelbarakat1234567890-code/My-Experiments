@@ -25,7 +25,7 @@
 - `GEMINI_API_KEY`
 - `GROQ_API_KEY`
 - `OPENROUTER_API_KEY`
-- `GITHUB_TOKEN`: Fine-grained GitHub token scoped only to `ABK` and `My-Experiments`, with Contents read/write, Pull requests read/write, Checks read, Commit statuses read, and Metadata read. Keep it as a Cloudflare Worker secret; never put it in Android or Git.
+- `GITHUB_TOKEN`: Fine-grained GitHub token scoped only to `ABK` and `My-Experiments`, with Contents read/write, Pull requests read/write, Checks read, Commit statuses read, Actions read/write, and Metadata read. Keep it as a Cloudflare Worker secret; never put it in Android or Git.
 
 أضف الأسرار من إعدادات Worker في Cloudflare. لا ترسلها في المحادثات.
 
@@ -49,6 +49,9 @@ The Worker exposes authenticated workspace endpoints:
 - \`GET /v1/github/file?repo=<owner/repo>&path=<repo-path>&ref=main\`: reads one allowlisted UTF-8 source file and returns its blob SHA and current main SHA.
 - \`POST /v1/github/patch\`: applies exact, single-occurrence replacements to existing allowlisted files only, checks the base commit and each file SHA, creates a dedicated \`ai-room/<request-id>\` branch, commits the changes, and opens a pull request.
 - \`GET /v1/github/pull-request?repo=<owner/repo>&number=<n>\`: returns pull request state and CI/check results.
+- `POST /v1/github/workflow/dispatch`: dispatches only the allowlisted ABK build workflow on `main`, with explicit owner approval and a `publish_release` switch.
+- `GET /v1/github/workflow-run?repo=<owner/repo>&run_id=<id>`: returns run/job/step status, artifact names, and verified job outputs.
+- `GET /v1/github/workflow-runs?repo=<owner/repo>&since=<ISO timestamp>`: finds a recently dispatched build run.
 
 Safety rules:
 - Only the two named repositories and the hard-coded path allowlist are accepted.
