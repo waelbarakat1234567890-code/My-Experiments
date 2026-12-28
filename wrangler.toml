@@ -1,0 +1,9 @@
+name = "ai-room-cloud-gateway"
+main = "src/index.js"
+compatibility_date = "2026-12-28"
+
+[vars]
+# Set these in the Cloudflare dashboard; never put API keys here.
+# GEMINI_MODEL = "..."
+# GROQ_MODEL = "..."
+# OPENROUTER_MODEL = "...:free"
