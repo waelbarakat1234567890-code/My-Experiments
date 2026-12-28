@@ -263,14 +263,24 @@ async function handleWorkspacePullRequestStatus(request, env) {
   const headSha = pull.head && pull.head.sha;
   let checks = { check_runs: [] };
   let status = { state: "pending", statuses: [] };
+  let files = [];
   if (headSha) {
     const results = await Promise.all([
       githubApi(env, "/repos/" + repo + "/commits/" + headSha + "/check-runs?per_page=100"),
       githubApi(env, "/repos/" + repo + "/commits/" + headSha + "/status"),
+      githubApi(env, "/repos/" + repo + "/pulls/" + number + "/files?per_page=20"),
     ]);
     checks = results[0];
     status = results[1];
+    files = results[2];
   }
+  const checkRuns = checks.check_runs || [];
+  const statusContexts = status.statuses || [];
+  const checksComplete = checkRuns.length > 0 && checkRuns.every(item =>
+    item.status === "completed" && item.conclusion === "success"
+  );
+  const statusContextsPass = statusContexts.every(item => item.state === "success");
+  const allChecksPassed = checksComplete && statusContextsPass;
   return json({
     repo,
     number,
@@ -279,9 +289,17 @@ async function handleWorkspacePullRequestStatus(request, env) {
     merged: Boolean(pull.merged),
     head_sha: headSha || null,
     base_sha: pull.base && pull.base.sha || null,
-    checks: (checks.check_runs || []).map(item => ({ name: item.name, status: item.status, conclusion: item.conclusion, html_url: item.html_url })),
+    all_checks_passed: allChecksPassed,
+    checks: checkRuns.map(item => ({ name: item.name, status: item.status, conclusion: item.conclusion, html_url: item.html_url })),
     combined_status: status.state || "pending",
-    statuses: (status.statuses || []).map(item => ({ context: item.context, state: item.state, description: item.description, target_url: item.target_url })),
+    statuses: statusContexts.map(item => ({ context: item.context, state: item.state, description: item.description, target_url: item.target_url })),
+    changed_files: (files || []).slice(0, 20).map(item => ({
+      filename: item.filename,
+      status: item.status,
+      additions: item.additions,
+      deletions: item.deletions,
+      patch: String(item.patch || "").slice(0, 8000),
+    })),
   });
 }
 
