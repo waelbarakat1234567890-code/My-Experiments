@@ -87,7 +87,7 @@ function isAllowedWorkspacePath(repo, path) {
       || (path.startsWith("app/src/main/java/com/example/platform/") && path.endsWith(".kt"))
       || path === "app/src/main/java/com/example/ui/AiRoomViewModel.kt"
       || (path.startsWith("app/src/test/java/com/example/") && path.endsWith(".kt"))
-      || path === ".github/workflows/build-abk-apk.yml";
+      ;
   }
   if (repo === "waelbarakat1234567890-code/My-Experiments") {
     return ["src/index.js", "README.md", "wrangler.toml"].includes(path);
