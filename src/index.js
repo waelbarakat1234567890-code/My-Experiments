@@ -339,6 +339,9 @@ async function handleWorkspaceWorkflowRun(request, env) {
     githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/jobs?per_page=50"),
     githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/artifacts?per_page=100"),
   ]);
+  if (run.path !== ".github/workflows/build-abk-apk.yml" || run.event !== "workflow_dispatch" || run.head_branch !== "main") {
+    return json({ error: { message: "Only the allowlisted ABK build workflow run can be inspected." } }, 403);
+  }
   const commitStatus = run.head_sha
     ? await githubApi(env, "/repos/" + repo + "/commits/" + run.head_sha + "/status")
     : { statuses: [] };
