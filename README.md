@@ -45,6 +45,7 @@
 
 The Worker exposes authenticated workspace endpoints:
 
+- `GET /v1/github/tree?repo=<owner/repo>&ref=main`: lists allowlisted source files and blob SHAs for safe planning.
 - \`GET /v1/github/file?repo=<owner/repo>&path=<repo-path>&ref=main\`: reads one allowlisted UTF-8 source file and returns its blob SHA and current main SHA.
 - \`POST /v1/github/patch\`: applies exact, single-occurrence replacements to existing allowlisted files only, checks the base commit and each file SHA, creates a dedicated \`ai-room/<request-id>\` branch, commits the changes, and opens a pull request.
 - \`GET /v1/github/pull-request?repo=<owner/repo>&number=<n>\`: returns pull request state and CI/check results.
