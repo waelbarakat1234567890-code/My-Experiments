@@ -25,7 +25,7 @@
 - `GEMINI_API_KEY`
 - `GROQ_API_KEY`
 - `OPENROUTER_API_KEY`
-- `GITHUB_TOKEN`: Fine-grained GitHub token scoped only to `ABK` and `My-Experiments`, with Contents read/write, Pull requests read/write, Actions read, and Metadata read. Keep it as a Cloudflare Worker secret; never put it in Android or Git.
+- `GITHUB_TOKEN`: Fine-grained GitHub token scoped only to `ABK` and `My-Experiments`, with Contents read/write, Pull requests read/write, Checks read, Commit statuses read, and Metadata read. Keep it as a Cloudflare Worker secret; never put it in Android or Git.
 
 أضف الأسرار من إعدادات Worker في Cloudflare. لا ترسلها في المحادثات.
 
