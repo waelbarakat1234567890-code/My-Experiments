@@ -73,6 +73,199 @@ function providerStatuses(env) {
 function assertFreeProvider(status) {
   if (!status.eligible) throw new Error(`${status.provider} blocked by free-only policy: ${status.reason}`);
 }
+
+const WORKSPACE_REPOSITORIES = new Set([
+  "waelbarakat1234567890-code/ABK",
+  "waelbarakat1234567890-code/My-Experiments",
+]);
+
+function isAllowedWorkspacePath(repo, path) {
+  if (typeof path !== "string" || !path || path.startsWith("/") || path.includes("\\") || path.split("/").some(part => part === ".." || part === ".")) return false;
+  if (repo === "waelbarakat1234567890-code/ABK") {
+    return (path.startsWith("app/src/main/java/com/example/data/") && path.endsWith(".kt"))
+      || (path.startsWith("app/src/main/java/com/example/models/") && path.endsWith(".kt"))
+      || (path.startsWith("app/src/main/java/com/example/platform/") && path.endsWith(".kt"))
+      || path === "app/src/main/java/com/example/ui/AiRoomViewModel.kt"
+      || (path.startsWith("app/src/test/java/com/example/") && path.endsWith(".kt"))
+      || path === ".github/workflows/build-abk-apk.yml";
+  }
+  if (repo === "waelbarakat1234567890-code/My-Experiments") {
+    return ["src/index.js", "README.md", "wrangler.toml"].includes(path);
+  }
+  return false;
+}
+
+function encodeRepoPath(path) {
+  return path.split("/").map(segment => encodeURIComponent(segment)).join("/");
+}
+
+async function githubApi(env, path, method = "GET", body = undefined) {
+  if (!env.GITHUB_TOKEN) throw new Error("GitHub workspace integration is not configured");
+  const response = await fetch("https://api.github.com" + path, {
+    method,
+    headers: {
+      authorization: "Bearer " + env.GITHUB_TOKEN,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "content-type": "application/json",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = typeof data.message === "string" ? data.message.slice(0, 240) : "GitHub API request failed";
+    throw new Error("GitHub API " + response.status + ": " + message);
+  }
+  return data;
+}
+
+function decodeGitHubText(content) {
+  const binary = atob(String(content || "").replace(/\s/g, ""));
+  const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function hasSecretMaterial(value) {
+  return /(gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{24,})/.test(value);
+}
+
+async function handleWorkspaceFile(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const path = url.searchParams.get("path") || "";
+  const ref = url.searchParams.get("ref") || "main";
+  if (!WORKSPACE_REPOSITORIES.has(repo) || !isAllowedWorkspacePath(repo, path) || ref !== "main") {
+    return json({ error: { message: "Repository, path, or ref is outside the workspace allowlist" } }, 403);
+  }
+  const file = await githubApi(env, "/repos/" + repo + "/contents/" + encodeRepoPath(path) + "?ref=main");
+  if (file.type !== "file" || file.encoding !== "base64" || typeof file.content !== "string") {
+    return json({ error: { message: "Requested workspace item is not a supported text file" } }, 415);
+  }
+  const currentRef = await githubApi(env, "/repos/" + repo + "/git/ref/heads/main");
+  return json({ repo, path, ref, base_sha: currentRef.object.sha, blob_sha: file.sha, size: file.size, content: decodeGitHubText(file.content) });
+}
+
+async function handleWorkspacePatch(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: { message: "Invalid JSON body" } }, 400); }
+  const repo = String(body.repo || "");
+  const baseBranch = String(body.base_branch || "main");
+  const baseSha = String(body.base_sha || "");
+  const requestId = String(body.request_id || "").toLowerCase();
+  const taskId = String(body.task_id || "").slice(0, 80);
+  const title = String(body.title || "AI ROOM workspace change").trim().slice(0, 100);
+  const summary = String(body.summary || "").trim().slice(0, 2000);
+  const approvedPaths = Array.isArray(body.approved_paths) ? body.approved_paths : [];
+  const operations = Array.isArray(body.operations) ? body.operations : [];
+  if (!WORKSPACE_REPOSITORIES.has(repo) || baseBranch !== "main") return json({ error: { message: "Repository or base branch is not allowed" } }, 403);
+  if (!/^[0-9a-f]{40}$/i.test(baseSha) || !/^[0-9a-f-]{16,64}$/i.test(requestId) || !taskId || !title || !summary) {
+    return json({ error: { message: "Missing or invalid request metadata" } }, 400);
+  }
+  if (operations.length < 1 || operations.length > 10) return json({ error: { message: "A patch must contain between 1 and 10 file operations" } }, 400);
+  const seenPaths = new Set();
+  const currentRef = await githubApi(env, "/repos/" + repo + "/git/ref/heads/main");
+  if (currentRef.object.sha !== baseSha) return json({ error: { message: "Base branch changed; refresh files and prepare the patch again", current_base_sha: currentRef.object.sha } }, 409);
+  const baseCommit = await githubApi(env, "/repos/" + repo + "/git/commits/" + baseSha);
+  const treeEntries = [];
+  let totalBytes = 0;
+  for (const operation of operations) {
+    const path = String(operation.path || "");
+    const oldText = typeof operation.old_text === "string" ? operation.old_text : "";
+    const newText = typeof operation.new_text === "string" ? operation.new_text : "";
+    const expectedBlobSha = String(operation.expected_blob_sha || "");
+    if (!isAllowedWorkspacePath(repo, path) || !approvedPaths.includes(path) || seenPaths.has(path)) {
+      return json({ error: { message: "Path is not approved or allowed: " + path.slice(0, 120) } }, 403);
+    }
+    if (!oldText || !/^[0-9a-f]{40}$/i.test(expectedBlobSha)) return json({ error: { message: "Invalid exact-replacement operation for " + path } }, 400);
+    if (hasSecretMaterial(oldText) || hasSecretMaterial(newText)) return json({ error: { message: "Patch rejected because it appears to contain credential material" } }, 400);
+    seenPaths.add(path);
+    const file = await githubApi(env, "/repos/" + repo + "/contents/" + encodeRepoPath(path) + "?ref=main");
+    if (file.type !== "file" || file.encoding !== "base64" || file.sha !== expectedBlobSha) {
+      return json({ error: { message: "File changed or is not a supported text file: " + path } }, 409);
+    }
+    const original = decodeGitHubText(file.content);
+    const first = original.indexOf(oldText);
+    if (first < 0 || original.indexOf(oldText, first + oldText.length) >= 0) {
+      return json({ error: { message: "Exact source snippet must occur exactly once: " + path } }, 409);
+    }
+    const updated = original.slice(0, first) + newText + original.slice(first + oldText.length);
+    totalBytes += new TextEncoder().encode(updated).length;
+    if (totalBytes > 350000) return json({ error: { message: "Patch exceeds the 350 KB total text limit" } }, 413);
+    const blob = await githubApi(env, "/repos/" + repo + "/git/blobs", "POST", { content: updated, encoding: "utf-8" });
+    treeEntries.push({ path, mode: "100644", type: "blob", sha: blob.sha });
+  }
+  const tree = await githubApi(env, "/repos/" + repo + "/git/trees", "POST", { base_tree: baseCommit.tree.sha, tree: treeEntries });
+  const planId = String(body.plan_id || "unspecified").slice(0, 80);
+  const commitMessage = ("AI ROOM: " + title + "\n\nTask: " + taskId + "\nPlan: " + planId + "\n\n" + summary).slice(0, 5000);
+  const commit = await githubApi(env, "/repos/" + repo + "/git/commits", "POST", {
+    message: commitMessage,
+    tree: tree.sha,
+    parents: [baseSha],
+  });
+  const branchName = "ai-room/" + requestId.slice(0, 32);
+  await githubApi(env, "/repos/" + repo + "/git/refs", "POST", { ref: "refs/heads/" + branchName, sha: commit.sha });
+  const changedPaths = Array.from(seenPaths);
+  const pullBody = [
+    "## AI ROOM change",
+    "",
+    summary,
+    "",
+    "- Task: " + taskId,
+    "- Plan: " + planId,
+    "- Base: " + baseSha,
+    "- Changed files:",
+    ...changedPaths.map(path => "- " + path),
+    "",
+    "This change is submitted as a reviewable pull request. It is not merged automatically.",
+  ].join("\n");
+  const pull = await githubApi(env, "/repos/" + repo + "/pulls", "POST", {
+    title,
+    head: branchName,
+    base: baseBranch,
+    body: pullBody,
+  });
+  return json({ success: true, repo, branch: branchName, commit_sha: commit.sha, pull_request: { number: pull.number, url: pull.html_url, state: pull.state }, changed_files: changedPaths, execution_state: "proposed_for_review" }, 201);
+}
+
+async function handleWorkspacePullRequestStatus(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const number = Number(url.searchParams.get("number"));
+  if (!WORKSPACE_REPOSITORIES.has(repo) || !Number.isInteger(number) || number < 1) {
+    return json({ error: { message: "Invalid repository or pull request number" } }, 400);
+  }
+  const pull = await githubApi(env, "/repos/" + repo + "/pulls/" + number);
+  const headSha = pull.head && pull.head.sha;
+  let checks = { check_runs: [] };
+  let status = { state: "pending", statuses: [] };
+  if (headSha) {
+    const results = await Promise.all([
+      githubApi(env, "/repos/" + repo + "/commits/" + headSha + "/check-runs?per_page=100"),
+      githubApi(env, "/repos/" + repo + "/commits/" + headSha + "/status"),
+    ]);
+    checks = results[0];
+    status = results[1];
+  }
+  return json({
+    repo,
+    number,
+    url: pull.html_url,
+    state: pull.state,
+    merged: Boolean(pull.merged),
+    head_sha: headSha || null,
+    base_sha: pull.base && pull.base.sha || null,
+    checks: (checks.check_runs || []).map(item => ({ name: item.name, status: item.status, conclusion: item.conclusion, html_url: item.html_url })),
+    combined_status: status.state || "pending",
+    statuses: (status.statuses || []).map(item => ({ context: item.context, state: item.state, description: item.description, target_url: item.target_url })),
+  });
+}
+
 function errorMessage(data, fallback) {
   return data?.error?.message || data?.message || fallback;
 }
@@ -271,6 +464,20 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
       return json({ status: "ok", service: "AI ROOM Cloud Gateway", billing_policy: "free-only" });
+    }
+
+
+    if (request.method === "GET" && url.pathname === "/v1/github/file") {
+      try { return await handleWorkspaceFile(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "POST" && url.pathname === "/v1/github/patch") {
+      try { return await handleWorkspacePatch(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/pull-request") {
+      try { return await handleWorkspacePullRequestStatus(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
     }
 
     if (request.method === "GET" && url.pathname === "/v1/providers/status") {
