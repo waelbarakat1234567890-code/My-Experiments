@@ -25,6 +25,7 @@
 - `GEMINI_API_KEY`
 - `GROQ_API_KEY`
 - `OPENROUTER_API_KEY`
+- `GITHUB_TOKEN`: Fine-grained GitHub token scoped only to `ABK` and `My-Experiments`, with Contents read/write, Pull requests read/write, Actions read, and Metadata read. Keep it as a Cloudflare Worker secret; never put it in Android or Git.
 
 أضف الأسرار من إعدادات Worker في Cloudflare. لا ترسلها في المحادثات.
 
@@ -41,7 +42,26 @@
 
 **الإعداد الافتراضي آمن ومغلق:** إذا لم تُضبط قائمة النماذج المجانية أو لم يكن تأكيد `*_FREE_TIER_ONLY=true` موجوداً، فسيُرفض استدعاء المزود ولن يتم التحويل إلى نموذج آخر غير مؤهل. لا تضع نموذجاً مدفوعاً في قوائم السماح. يجب أيضاً تعطيل الفوترة وإعادة التعبئة التلقائية من لوحة كل مزود؛ الكود لا يستطيع قراءة إعدادات الفوترة الخاصة بحسابك أو إثباتها بنفسه.
 
+## GitHub Workspace Execution (review-first)
+
+The Worker exposes authenticated workspace endpoints:
+
+- \`GET /v1/github/file?repo=<owner/repo>&path=<repo-path>&ref=main\`: reads one allowlisted UTF-8 source file and returns its blob SHA and current main SHA.
+- \`POST /v1/github/patch\`: applies exact, single-occurrence replacements to existing allowlisted files only, checks the base commit and each file SHA, creates a dedicated \`ai-room/<request-id>\` branch, commits the changes, and opens a pull request.
+- \`GET /v1/github/pull-request?repo=<owner/repo>&number=<n>\`: returns pull request state and CI/check results.
+
+Safety rules:
+- Only the two named repositories and the hard-coded path allowlist are accepted.
+- New files, deletes, arbitrary branches, direct writes to \`main\`, and automatic merges are not supported.
+- Every patch must include an approved-path list, exact old/new snippets, and expected file blob SHA.
+- Ambiguous or stale patches are rejected; no fuzzy replacement is performed.
+- The GitHub token remains in the Worker secret and is never returned to the app.
+- Pull requests are not merged automatically; owner review/merge remains the final authorization boundary.
+
+Set \`GITHUB_TOKEN\` in Cloudflare Worker Secrets before using these routes. If it is missing, the endpoints fail closed with HTTP 503.
+
 ## الربط من التطبيق
+
 
 - Base URL: عنوان HTTPS الذي يعطيه Cloudflare بعد النشر.
 - المسار: `/v1/chat/completions`.
