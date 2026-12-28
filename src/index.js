@@ -268,6 +268,113 @@ async function handleWorkspacePatch(request, env) {
   return json({ success: true, repo, branch: branchName, commit_sha: commit.sha, pull_request: { number: pull.number, url: pull.html_url, state: pull.state }, changed_files: changedPaths, execution_state: "proposed_for_review" }, existingPull ? 200 : 201);
 }
 
+async function handleWorkspaceWorkflowDispatch(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const body = await request.json();
+  const repo = String(body.repository || "");
+  const workflow = String(body.workflow_id || "");
+  const ref = String(body.ref || "");
+  const taskId = String(body.task_id || "");
+  const planId = String(body.plan_id || "");
+  const publishRelease = body.publish_release === true;
+  if (repo !== "waelbarakat1234567890-code/ABK" || workflow !== "build-abk-apk.yml" || ref !== "main" ||
+      body.owner_approved !== true || !taskId || !planId) {
+    return json({ error: { message: "Only an owner-approved ABK build workflow on main is permitted" } }, 403);
+  }
+  const workflowPath = "/repos/" + repo + "/actions/workflows/" + workflow;
+  const before = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=1");
+  const beforeId = before.workflow_runs && before.workflow_runs[0] ? Number(before.workflow_runs[0].id) : 0;
+  const requestedAt = new Date().toISOString();
+  await githubApi(env, workflowPath + "/dispatches", "POST", {
+    ref: "main",
+    inputs: {
+      publish_release: publishRelease ? "true" : "false",
+      task_id: taskId.slice(0, 120),
+      plan_id: planId.slice(0, 120),
+    },
+  });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 1250));
+    const latest = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=10");
+    const run = (latest.workflow_runs || [])
+      .filter(item => Number(item.id) > beforeId && Date.parse(item.created_at || "") >= Date.parse(requestedAt) - 5000)
+      .sort((a, b) => Number(b.id) - Number(a.id))[0];
+    if (run) {
+      return json({
+        success: true,
+        run_id: Number(run.id),
+        run_number: run.run_number,
+        status: run.status,
+        url: run.html_url,
+        requested_at: requestedAt,
+        publish_release: publishRelease,
+        task_id: taskId,
+        plan_id: planId,
+      }, 202);
+    }
+  }
+  return json({
+    success: true,
+    run_id: null,
+    requested_at: requestedAt,
+    publish_release: publishRelease,
+    task_id: taskId,
+    plan_id: planId,
+    message: "Workflow dispatch accepted; run ID is not visible yet.",
+  }, 202);
+}
+
+async function handleWorkspaceWorkflowRun(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const runId = Number(url.searchParams.get("run_id"));
+  if (repo !== "waelbarakat1234567890-code/ABK" || !Number.isInteger(runId) || runId < 1) {
+    return json({ error: { message: "Invalid ABK workflow run reference" } }, 400);
+  }
+  const [run, jobs, artifacts] = await Promise.all([
+    githubApi(env, "/repos/" + repo + "/actions/runs/" + runId),
+    githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/jobs?per_page=50"),
+    githubApi(env, "/repos/" + repo + "/actions/runs/" + runId + "/artifacts?per_page=100"),
+  ]);
+  const buildJob = (jobs.jobs || []).find(item => item.name === "build") || (jobs.jobs || [])[0] || null;
+  return json({
+    id: run.id,
+    run_number: run.run_number,
+    status: run.status,
+    conclusion: run.conclusion,
+    url: run.html_url,
+    created_at: run.created_at,
+    head_sha: run.head_sha,
+    job: buildJob ? {
+      name: buildJob.name,
+      status: buildJob.status,
+      conclusion: buildJob.conclusion,
+      outputs: buildJob.outputs || {},
+      steps: (buildJob.steps || []).map(step => ({ name: step.name, status: step.status, conclusion: step.conclusion })),
+    } : null,
+    artifacts: (artifacts.artifacts || []).map(item => ({ name: item.name, expired: item.expired, size_in_bytes: item.size_in_bytes })),
+  });
+}
+
+async function handleWorkspaceWorkflowRuns(request, env) {
+  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
+  const url = new URL(request.url);
+  const repo = url.searchParams.get("repo") || "";
+  const since = url.searchParams.get("since") || "";
+  if (repo !== "waelbarakat1234567890-code/ABK" || !Number.isFinite(Date.parse(since))) {
+    return json({ error: { message: "Invalid workflow search reference" } }, 400);
+  }
+  const result = await githubApi(env, "/repos/" + repo + "/actions/workflows/build-abk-apk.yml/runs?branch=main&event=workflow_dispatch&per_page=20");
+  const runs = (result.workflow_runs || [])
+    .filter(item => Date.parse(item.created_at || "") >= Date.parse(since) - 5000)
+    .map(item => ({ id: item.id, run_number: item.run_number, status: item.status, conclusion: item.conclusion, url: item.html_url, created_at: item.created_at }));
+  return json({ runs });
+}
+
 async function handleWorkspacePullRequestStatus(request, env) {
   if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
   if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
@@ -532,6 +639,18 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/github/patch") {
       try { return await handleWorkspacePatch(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "POST" && url.pathname === "/v1/github/workflow/dispatch") {
+      try { return await handleWorkspaceWorkflowDispatch(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/workflow-run") {
+      try { return await handleWorkspaceWorkflowRun(request, env); }
+      catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/github/workflow-runs") {
+      try { return await handleWorkspaceWorkflowRuns(request, env); }
       catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
     }
     if (request.method === "GET" && url.pathname === "/v1/github/pull-request") {
