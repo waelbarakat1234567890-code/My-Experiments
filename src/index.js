@@ -278,14 +278,19 @@ async function handleWorkspaceWorkflowDispatch(request, env) {
   const taskId = String(body.task_id || "");
   const planId = String(body.plan_id || "");
   const publishRelease = body.publish_release === true;
+  // This gateway endpoint is CI-validation-only. A client-supplied boolean is not
+  // proof of owner approval and must never authorize publication of the official APK.
   if (repo !== "waelbarakat1234567890-code/ABK" || workflow !== "build-abk-apk.yml" || ref !== "main" ||
-      body.owner_approved !== true || !taskId || !planId) {
-    return json({ error: { message: "Only an owner-approved ABK build workflow on main is permitted" } }, 403);
+      publishRelease || !taskId || !planId) {
+    return json({ error: { message: "Only non-release ABK CI validation on main is permitted; official releases must use the owner-controlled GitHub workflow." } }, 403);
   }
   const workflowPath = "/repos/" + repo + "/actions/workflows/" + workflow;
   const runTitle = "AI ROOM task " + taskId.slice(0, 120) + " | release=" + String(publishRelease);
   const before = await githubApi(env, workflowPath + "/runs?branch=main&event=workflow_dispatch&per_page=100");
-  const existingRun = (before.workflow_runs || []).find(item => item.display_title === runTitle);
+  const existingRun = (before.workflow_runs || []).find(item =>
+    item.display_title === runTitle &&
+    ["queued", "in_progress", "requested", "waiting", "pending"].includes(item.status)
+  );
   if (existingRun) {
     return json({
       success: true,
