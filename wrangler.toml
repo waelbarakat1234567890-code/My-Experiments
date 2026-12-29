@@ -13,5 +13,7 @@ compatibility_date = "2026-12-28"
 # GROQ_FREE_TIER_ONLY = "true"  # only after account billing is disabled/verified
 # GITHUB_TOKEN is a Worker secret; never put it in vars or source.
 
-# Required for Wrangler Worker Previews; production settings remain unchanged.
-previews = {}
+# Preview-only placeholder required by Cloudflare's Wrangler preview build.
+# This value is non-secret and is not used by the Worker runtime.
+[previews.vars]
+previews = "preview-disabled"
