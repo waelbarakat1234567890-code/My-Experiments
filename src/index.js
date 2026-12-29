@@ -107,15 +107,15 @@ function freeProviderStatus(provider, model, apiKey, allowlistRaw, freeOnlyFlag)
 function providerStatuses(env) {
   const gemini = freeProviderStatus("gemini", env.GEMINI_MODEL, env.GEMINI_API_KEY, env.GEMINI_FREE_MODEL_ALLOWLIST, env.GEMINI_FREE_TIER_ONLY);
   const groq = freeProviderStatus("groq", env.GROQ_MODEL, env.GROQ_API_KEY, env.GROQ_FREE_MODEL_ALLOWLIST, env.GROQ_FREE_TIER_ONLY);
-  const model = env.OPENROUTER_MODEL || "";
+  const model = env.OPENROUTER_MODEL || FREE_OPENROUTER_MODELS[0].id;
   const keyConfigured = Boolean(env.OPENROUTER_API_KEY);
-  const freeOnly = model.endsWith(":free");
-  const modelAllowed = freeOnly;
-  const eligible = keyConfigured && Boolean(model) && modelAllowed;
+  const modelAllowed = FREE_OPENROUTER_MODEL_IDS.has(model);
+  const freeOnly = modelAllowed;
+  const eligible = keyConfigured && modelAllowed;
   const openrouter = {
-    provider: "openrouter", model: model || null, configured: keyConfigured && Boolean(model),
+    provider: "openrouter", model, configured: keyConfigured,
     freeOnly, modelAllowed, eligible,
-    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !modelAllowed ? "model must end with :free" : null,
+    reason: !keyConfigured ? "provider API key is not configured" : !modelAllowed ? "model is not in the curated free-only catalog" : null,
   };
   return [gemini, groq, openrouter];
 }
@@ -649,6 +649,9 @@ async function handleChat(request, env) {
   const statuses = providerStatuses(env);
   const statusByName = Object.fromEntries(statuses.map(item => [item.provider, item]));
   const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
+  if (requestedModel && requestedModel !== "abk-auto" && !FREE_OPENROUTER_MODEL_IDS.has(requestedModel)) {
+    return json({ error: { message: "Requested model is not in the free-only model catalog; paid models are blocked." } }, 400);
+  }
   const selectedModel = selectFreeModel(requestedModel, body.messages);
   const openRouterKeyReady = Boolean(env.OPENROUTER_API_KEY);
   const attempts = [
