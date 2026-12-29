@@ -76,8 +76,8 @@ function freeProviderStatus(provider, model, apiKey, allowlistRaw, freeOnlyFlag)
   const modelConfigured = Boolean(model);
   const freeOnly = String(freeOnlyFlag || "").trim().toLowerCase() === "true";
   const modelAllowed = modelConfigured && allowlist.includes(model);
-  const eligible = keyConfigured && modelConfigured && freeOnly && modelAllowed;
-  let reason = null;
+  const eligible = false; // Fail closed: provider billing eligibility is not independently verifiable.
+  let reason = "provider billing eligibility cannot be independently verified";
   if (!keyConfigured) reason = "provider API key is not configured";
   else if (!modelConfigured) reason = "provider model is not configured";
   else if (!freeOnly) reason = "free-tier-only confirmation is not enabled";
@@ -92,11 +92,11 @@ function providerStatuses(env) {
   const keyConfigured = Boolean(env.OPENROUTER_API_KEY);
   const freeOnly = model.endsWith(":free");
   const modelAllowed = freeOnly;
-  const eligible = keyConfigured && Boolean(model) && modelAllowed;
+  const eligible = false; // A :free model label alone does not prove zero billing risk.
   const openrouter = {
     provider: "openrouter", model: model || null, configured: keyConfigured && Boolean(model),
     freeOnly, modelAllowed, eligible,
-    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !modelAllowed ? "model must end with :free" : null,
+    reason: !keyConfigured ? "provider API key is not configured" : !model ? "provider model is not configured" : !modelAllowed ? "model must end with :free" : "provider billing eligibility cannot be independently verified",
   };
   return [gemini, groq, openrouter];
 }
