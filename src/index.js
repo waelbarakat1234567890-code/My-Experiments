@@ -107,15 +107,16 @@ function freeProviderStatus(provider, model, apiKey, allowlistRaw, freeOnlyFlag)
 function providerStatuses(env) {
   const gemini = freeProviderStatus("gemini", env.GEMINI_MODEL, env.GEMINI_API_KEY, env.GEMINI_FREE_MODEL_ALLOWLIST, env.GEMINI_FREE_TIER_ONLY);
   const groq = freeProviderStatus("groq", env.GROQ_MODEL, env.GROQ_API_KEY, env.GROQ_FREE_MODEL_ALLOWLIST, env.GROQ_FREE_TIER_ONLY);
-  const model = env.OPENROUTER_MODEL || FREE_OPENROUTER_MODELS[0].id;
+  // Chat routing selects only from this fixed catalog; legacy OPENROUTER_MODEL must not block auto mode.
+  const model = "abk-auto";
   const keyConfigured = Boolean(env.OPENROUTER_API_KEY);
-  const modelAllowed = FREE_OPENROUTER_MODEL_IDS.has(model);
-  const freeOnly = modelAllowed;
-  const eligible = keyConfigured && modelAllowed;
+  const modelAllowed = true;
+  const freeOnly = true;
+  const eligible = keyConfigured;
   const openrouter = {
     provider: "openrouter", model, configured: keyConfigured,
     freeOnly, modelAllowed, eligible,
-    reason: !keyConfigured ? "provider API key is not configured" : !modelAllowed ? "model is not in the curated free-only catalog" : null,
+    reason: !keyConfigured ? "provider API key is not configured" : null,
   };
   return [gemini, groq, openrouter];
 }
@@ -679,6 +680,8 @@ async function handleChat(request, env) {
         ...result,
         ai_room: {
           provider,
+          selected_model: selectedModel,
+          response_model: result.model || selectedModel,
           fallback_used: failures.length > 0,
           failed_providers: failures,
           billing_policy: "free-only",
