@@ -14,6 +14,25 @@
  *   OPENROUTER_MODEL  (must end with :free)
  */
 
+const FREE_OPENROUTER_MODELS = [
+  { id: "nvidia/nemotron-3.5-super-vl:free", name: "Nemotron 3.5 Super VL", purpose: "vision_documents_research", input: ["text", "image", "video"] },
+  { id: "nvidia/nemotron-3-ultra-550b-a55b:free", name: "Nemotron 3 Ultra", purpose: "reasoning_planning", input: ["text"] },
+  { id: "z-ai/glm-5.3:free", name: "GLM 5.3", purpose: "coding_reasoning", input: ["text"] },
+  { id: "recursive/flint-v1.1:free", name: "Flint 1.1", purpose: "coding_agents", input: ["text"] },
+  { id: "google/gemma-4-26b-a4b-it:free", name: "Gemma 4 26B A4B", purpose: "multilingual_vision", input: ["text", "image", "video"] },
+];
+
+const FREE_OPENROUTER_MODEL_IDS = new Set(FREE_OPENROUTER_MODELS.map(model => model.id));
+
+function selectFreeModel(requestedModel, messages) {
+  if (requestedModel && FREE_OPENROUTER_MODEL_IDS.has(requestedModel)) return requestedModel;
+  const prompt = (messages || []).map(message => String(message.content || "")).join("\\n").toLowerCase();
+  if (/flint|coding agent|برمج|كود|مستودع|github/.test(prompt)) return "recursive/flint-v1.1:free";
+  if (/صورة|صور|مستند|ملف pdf|فيديو|image|document|video/.test(prompt)) return "nvidia/nemotron-3.5-super-vl:free";
+  if (/حلل بعمق|استدلال|خطة|معمار|reason|plan|architect/.test(prompt)) return "z-ai/glm-5.3:free";
+  return "nvidia/nemotron-3.5-super-vl:free";
+}
+
 const corsHeaders = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
@@ -629,19 +648,24 @@ async function handleChat(request, env) {
   // Fail closed: a provider is called only when its model is explicitly allowlisted as free.
   const statuses = providerStatuses(env);
   const statusByName = Object.fromEntries(statuses.map(item => [item.provider, item]));
+  const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
+  const selectedModel = selectFreeModel(requestedModel, body.messages);
+  const openRouterKeyReady = Boolean(env.OPENROUTER_API_KEY);
   const attempts = [
-    ["gemini", () => {
-      assertFreeProvider(statusByName.gemini);
-      return callGemini(body, env);
-    }],
-    ["groq", () => {
-      assertFreeProvider(statusByName.groq);
-      return callOpenAiCompatible("Groq", "https://api.groq.com/openai/v1/chat/completions", env.GROQ_API_KEY, env.GROQ_MODEL, body);
-    }],
-    ["openrouter", () => {
-      assertFreeProvider(statusByName.openrouter);
-      return callOpenAiCompatible("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", env.OPENROUTER_API_KEY, env.OPENROUTER_MODEL, body, { "http-referer": "https://airoom.app", "x-title": "AI ROOM" });
-    }],
+    ...FREE_OPENROUTER_MODELS
+      .filter(model => model.id === selectedModel)
+      .map(model => ["openrouter", () => {
+        if (!openRouterKeyReady) throw new Error("OpenRouter API key is not configured");
+        const requestBody = {
+          ...body,
+          provider: { allow_fallbacks: false },
+        };
+        return callOpenAiCompatible(
+          "OpenRouter", "https://openrouter.ai/api/v1/chat/completions",
+          env.OPENROUTER_API_KEY, model.id, requestBody,
+          { "http-referer": "https://airoom.app", "x-title": "AI ROOM" },
+        );
+      }]),
   ];
 
   const failures = [];
@@ -666,7 +690,7 @@ async function handleChat(request, env) {
 
   return json({
     error: {
-      message: "All configured free providers failed",
+      message: "The selected free OpenRouter model failed or is unavailable. No paid model fallback was attempted.",
       providers: failures,
     },
     ai_room: { billing_policy: "free-only", free_policy_enforced: true, policy_version: 2 },
@@ -727,7 +751,14 @@ export default {
       if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
       return json({
         object: "list",
-        data: [{ id: "abk-auto", object: "model", owned_by: "ai-room" }],
+        data: [
+          { id: "abk-auto", object: "model", owned_by: "ai-room", free: true },
+          ...FREE_OPENROUTER_MODELS.map(model => ({
+            id: model.id, object: "model", owned_by: "openrouter",
+            name: model.name, purpose: model.purpose, input: model.input,
+            free: true, pricing: { prompt: "0", completion: "0" },
+          })),
+        ],
       });
     }
 
