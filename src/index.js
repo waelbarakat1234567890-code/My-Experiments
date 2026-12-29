@@ -34,9 +34,40 @@ function bearer(request) {
 }
 
 function isAuthorized(request, env) {
-  const expected = env.ABK_PROXY_TOKEN;
+  const expected = String(env.ABK_PROXY_TOKEN || "").trim();
   const supplied = bearer(request);
   return Boolean(expected && supplied && supplied === expected);
+}
+
+function authorizationFailure() {
+  return json({
+    error: {
+      code: "GATEWAY_TOKEN_MISMATCH",
+      stage: "authentication",
+      message: "رفض الخادم السحابي المصادقة: رمز الربط المحفوظ في التطبيق لا يطابق رمز ABK_PROXY_TOKEN في بيئة الخادم. لم يتم إرسال طلب إلى أي مزود ذكاء اصطناعي.",
+      retryable: false,
+      action: "sync_gateway_token",
+    },
+    ai_room: { gateway_reached: true, authenticated: false, provider_called: false },
+  }, 401);
+}
+
+function connectionStatus(request, env) {
+  if (!isAuthorized(request, env)) return authorizationFailure();
+  const providers = providerStatuses(env);
+  return json({
+    status: "authenticated",
+    gateway_reached: true,
+    authenticated: true,
+    provider_called: false,
+    billing_policy: "free-only",
+    free_policy_enforced: true,
+    policy_version: 2,
+    any_provider_eligible: providers.some(provider => provider.eligible),
+    providers: providers.map(({ provider, model, configured, freeOnly, modelAllowed, eligible, reason }) => ({
+      provider, model, configured, freeOnly, modelAllowed, eligible, reason,
+    })),
+  });
 }
 
 function freeProviderStatus(provider, model, apiKey, allowlistRaw, freeOnlyFlag) {
@@ -131,7 +162,7 @@ function hasSecretMaterial(value) {
 
 
 async function handleWorkspaceTree(request, env) {
-  if (!isAuthorized(request, env)) return json({ error: { message: "Unauthorized" } }, 401);
+  if (!isAuthorized(request, env)) return authorizationFailure();
   if (!env.GITHUB_TOKEN) return json({ error: { message: "GitHub workspace integration is not configured" } }, 503);
   const url = new URL(request.url);
   const repo = url.searchParams.get("repo") || "";
@@ -681,6 +712,10 @@ export default {
     if (request.method === "GET" && url.pathname === "/v1/github/pull-request") {
       try { return await handleWorkspacePullRequestStatus(request, env); }
       catch (error) { return json({ error: { message: String(error?.message || error).slice(0, 400) } }, 502); }
+    }
+
+    if (request.method === "GET" && url.pathname === "/v1/connection/status") {
+      return connectionStatus(request, env);
     }
 
     if (request.method === "GET" && url.pathname === "/v1/providers/status") {
